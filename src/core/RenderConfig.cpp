@@ -41,7 +41,14 @@ std::string availableDrivers() {
 }  // namespace
 
 bool setRenderBackendFromName(const std::string& request) {
+#ifdef _WIN32
+    std::string name = lower(request);
+    if (name == "dx12" || name == "d3d12") name = "direct3d12";
+    if (name == "dx11" || name == "d3d11") name = "direct3d11";
+    if (name == "vk") name = "vulkan";
+#else
     const std::string name = lower(request);
+#endif
     // Note: do not alias "gpu" to automatic selection -- SDL exposes a real
     // render driver called "gpu" (the SDL_GPU backend), and --renderer gpu has
     // to select that one.

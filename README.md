@@ -40,6 +40,19 @@ cmake --build build-release -j
 
 > 注意：`-DCMAKE_BUILD_TYPE` 不填默认是无优化构建，皮肤解码/缩放会明显变慢。
 
+### Windows 32 位（MinGW-w64）
+
+工程自带 PowerShell 构建脚本，默认使用当前项目约定的 WinLibs i686 GCC
+16.2.0，统一构建静态依赖和主程序，不读取 Qt 子工程：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build-win32\build.ps1
+```
+
+产物位于 `build-win32\app\TTPlayerSDL3.exe`。依赖完整且编译器未变化时会
+直接复用；需要从头重建依赖时增加 `-CleanDependencies`，需要同时构建测试时
+增加 `-BuildTests`。也可用 `-ToolchainRoot` 指定另一套 i686 WinLibs 根目录。
+
 ## 运行
 
 ```bash
@@ -67,8 +80,23 @@ TTPLAYER_RENDERER=software ./build-release/TTPlayerSDL3 --skin ...
   参与 `SDL_RenderPresent`。CPU 和 GPU 共用皮肤 alpha 遮罩，透明留白不会拦截
   鼠标，同时不会重画或覆盖滑块、LED、文字与按钮 hover 状态。播放列表和歌词
   窗口缩放时，输入遮罩会按画面相同的九宫格规则同步重建。
-- Windows/macOS 已通过 `WindowInputShape` 留出同一原生后端接口；原生实现补齐前，
-  加速渲染器沿用 SDL shape，CPU 模式仍跳过 SDL shape，以免触发其软件混合缺陷。
+- Windows CPU 模式使用 `UpdateLayeredWindow` 保留已显示的位图，纯移动不重新绘制；
+  缩放缓冲区按比例扩容，减少纹理缓存重建。Windows 加速模式使用原生窗口区域，
+  合并相同的扫描行后一次提交，避免 SDL 重复缩放遮罩与额外合成遮罩纹理。
+- Windows 联动拖动批量提交窗口位置；交互缩放同时提交位置和尺寸。皮肤目录在首次
+  切换皮肤时才扫描，字体路径按字体族缓存。这些优化不改变 Linux/X11 路径。
+- Windows 纯拖动独立于 16 ms 重绘节拍，按最新指针位置合并提交，最高 250 次/秒；
+  缩放仍和重绘保持同一节拍。Windows 构建脚本自动应用 SDL 3.2.10 的局部补丁，
+  在 DWM 可用、DX11 批量纯移动时省去 SDL 主动添加的重绘请求；实际窗口损伤、
+  缩放、重新显示及跨屏变化仍按原逻辑处理。使用未打补丁的 SDL 仍可正常运行。
+- macOS 的原生输入区域接口尚未实现，加速渲染器仍沿用 SDL shape 回退。
+
+Windows CPU/DX11 的测量方法、结果和回归范围见
+[Windows 性能验证](docs/WINDOWS_PERFORMANCE.md)。
+
+Windows CPU/DX11 的频谱按同色行批量绘制，模糊波形按原有图层顺序批量提交；
+不减少采样点或动画更新。CPU 的透明像素转换使用运行时检测的 SSE2 加速，
+结果与原 SDL 转换逐字节一致，不支持 SSE2 时继续使用原算法。
 
 ## 测试与验证
 

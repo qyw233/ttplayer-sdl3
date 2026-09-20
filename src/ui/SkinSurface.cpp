@@ -12,11 +12,48 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#include "platform/WindowsRenderer.h"
+#include <windows.h>
+#include <dwmapi.h>
+#endif
+
 #ifdef TTPLAYER_HAS_X11_CURSORS
 #include <X11/Xlib.h>
 #endif
 
 namespace tts {
+
+#ifdef _WIN32
+namespace {
+struct PendingMove {
+    SDL_Window* window;
+    HWND hwnd;
+    int x, y;
+};
+std::vector<PendingMove> pendingWindowsMoves;
+
+HWND geometryWindowHandle(SDL_Window* window) {
+    if (!(SDL_GetWindowFlags(window) & SDL_WINDOW_BORDERLESS)) return nullptr;
+    HWND hwnd = static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(window),
+        SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+    if (!hwnd || (GetWindowLongPtr(hwnd, GWL_STYLE) & WS_CHILD)) return nullptr;
+    return hwnd;
+}
+
+// Windows CPU mode presents through UpdateLayeredWindow instead of SDL's
+// window framebuffer, which has no alpha channel (see WindowLayeredSurface.h).
+// TTPLAYER_WIN_PRESENT=sdl restores the old path for an A/B comparison.
+bool layeredPresentRequested() {
+    if (renderBackend() != RenderBackend::Software) return false;
+    const char* mode = getenv("TTPLAYER_WIN_PRESENT");
+    if (mode && (SDL_strcasecmp(mode, "sdl") == 0 || SDL_strcasecmp(mode, "off") == 0)) {
+        return false;
+    }
+    return true;
+}
+}  // namespace
+#endif
 
 
 namespace {
@@ -177,6 +214,12 @@ bool SkinSurface::create(const std::string& title, int w, int h, bool resizable,
     logicalGeometry_ = Rect(0, 0, w, h);
     resizable_ = resizable;
 
+#ifdef _WIN32
+    const bool wantLayered = layeredPresentRequested();
+#else
+    const bool wantLayered = false;
+#endif
+
     SDL_PropertiesID props = SDL_CreateProperties();
     SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, title.c_str());
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, w);
@@ -184,7 +227,10 @@ bool SkinSurface::create(const std::string& title, int w, int h, bool resizable,
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, SDL_WINDOWPOS_UNDEFINED);
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, SDL_WINDOWPOS_UNDEFINED);
     SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_BORDERLESS_BOOLEAN, true);
-    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_TRANSPARENT_BOOLEAN, true);
+    // A transparent window makes DWM composite the framebuffer's fourth byte
+    // as per-pixel alpha.  The layered path owns that byte itself and must not
+    // have blur-behind enabled underneath it.
+    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_TRANSPARENT_BOOLEAN, !wantLayered);
     SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, resizable);
     SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, true);
     if (utility) {
@@ -198,14 +244,41 @@ bool SkinSurface::create(const std::string& title, int w, int h, bool resizable,
         return false;
     }
     windowId_ = SDL_GetWindowID(window_);
+#ifdef _WIN32
+    if (wantLayered) {
+        int pixelW = w, pixelH = h;
+        SDL_GetWindowSizeInPixels(window_, &pixelW, &pixelH);
+        if (pixelW != w || pixelH != h) {
+            // The layered surface is published in physical pixels.  A scaled
+            // window would need a second mapping, so leave those to SDL until
+            // the rest of the code grows a pixel/logical distinction.
+            TTS_WARN("layered present needs a 1:1 window (logical %dx%d, pixels %dx%d); "
+                     "using SDL presentation", w, h, pixelW, pixelH);
+        } else if (layered_.attach(window_, w, h)) {
+            renderer_ = layered_.renderer();
+            layeredActive_ = true;
+        } else {
+            TTS_WARN("layered present unavailable (%s); using SDL presentation",
+                     SDL_GetError());
+        }
+    }
+#endif
     // nullptr => SDL picks the best backend (GPU first); "software" forces the
     // CPU renderer.  Selection is shared by every window.
-    renderer_ = SDL_CreateRenderer(window_, renderDriverName());
+    if (!renderer_) {
+#ifdef _WIN32
+        renderer_ = createWindowsRenderer(window_, renderDriverName());
+#else
+        renderer_ = SDL_CreateRenderer(window_, renderDriverName());
+#endif
+    }
+#ifndef _WIN32
     if (!renderer_ && renderDriverName()) {
         TTS_WARN("renderer '%s' unavailable (%s); falling back to automatic selection",
                  renderDriverName(), SDL_GetError());
         renderer_ = SDL_CreateRenderer(window_, nullptr);
     }
+#endif
     if (!renderer_) {
         TTS_WARN("create renderer failed: %s", SDL_GetError());
         return false;
@@ -214,7 +287,18 @@ bool SkinSurface::create(const std::string& title, int w, int h, bool resizable,
         softwareRenderer_ = SDL_strcmp(name, SDL_SOFTWARE_RENDERER) == 0;
     }
     textures_.setRenderer(renderer_);
-    SDL_SetRenderLogicalPresentation(renderer_, w, h, SDL_LOGICAL_PRESENTATION_STRETCH);
+#ifdef _WIN32
+    if (layeredActive_) {
+        // The backing store is rounded up so a resize can reuse it, so the
+        // drawable area is set with a viewport instead of logical presentation.
+        // Both are 1:1 here, so drawing coordinates are unchanged.
+        const SDL_Rect viewport{0, 0, w, h};
+        SDL_SetRenderViewport(renderer_, &viewport);
+    } else
+#endif
+    {
+        SDL_SetRenderLogicalPresentation(renderer_, w, h, SDL_LOGICAL_PRESENTATION_STRETCH);
+    }
     rendererW_ = w;
     rendererH_ = h;
     SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
@@ -223,7 +307,20 @@ bool SkinSurface::create(const std::string& title, int w, int h, bool resizable,
 
 void SkinSurface::destroy() {
     clearTextCache();
-    if (renderer_) { textures_.clear(); SDL_DestroyRenderer(renderer_); renderer_ = nullptr; }
+    if (renderer_) {
+        textures_.clear();
+#ifdef _WIN32
+        // The presenter owns its renderer (and the DIB it draws into).
+        if (!layeredActive_)
+#endif
+        SDL_DestroyRenderer(renderer_);
+        renderer_ = nullptr;
+    }
+#ifdef _WIN32
+    // Before the HWND goes away: the presenter still holds GDI objects for it.
+    layered_.detach();
+    layeredActive_ = false;
+#endif
     if (window_) { SDL_DestroyWindow(window_); window_ = nullptr; }
     shapeSource_.reset();
     shapeBackend_ = ShapeBackend::Inactive;
@@ -235,10 +332,25 @@ void SkinSurface::setVisible(bool v) {
     if (!window_) return;
     if (v) {
         dirty_ = true;
+#ifdef _WIN32
+        if (nativeShowDeferred_) return;
+#endif
         SDL_ShowWindow(window_);
     }
     else SDL_HideWindow(window_);
 }
+
+#ifdef _WIN32
+void SkinSurface::setNativeShowDeferred(bool deferred) {
+    nativeShowDeferred_ = deferred;
+    if (deferred || !window_) return;
+    if (visible_) {
+        SDL_ShowWindow(window_);
+    } else {
+        SDL_HideWindow(window_);
+    }
+}
+#endif
 
 void SkinSurface::setAlwaysOnTop(bool v) {
     if (window_) SDL_SetWindowAlwaysOnTop(window_, v);
@@ -269,6 +381,12 @@ void SkinSurface::setPositionBatched(int x, int y) {
     logicalGeometry_.y = y;
     lastSubmitted_ = logicalGeometry_;
     if (!window_) return;
+#ifdef _WIN32
+    if (HWND hwnd = geometryWindowHandle(window_)) {
+        pendingWindowsMoves.push_back({window_, hwnd, x, y});
+        return;
+    }
+#endif
 #ifdef TTPLAYER_HAS_X11_CURSORS
     // Queue the move without flushing: a group drag moves up to four windows
     // per frame, and sending them as one batch keeps them in lockstep instead
@@ -285,6 +403,42 @@ void SkinSurface::setPositionBatched(int x, int y) {
 }
 
 void flushWindowGeometryRequests() {
+#ifdef _WIN32
+    if (!pendingWindowsMoves.empty()) {
+        std::vector<PendingMove> moves;
+        moves.swap(pendingWindowsMoves);
+        BOOL composited = FALSE;
+        const bool retain = SUCCEEDED(DwmIsCompositionEnabled(&composited)) && composited &&
+            !getenv("TTPLAYER_DISABLE_RETAINED_MOVE");
+        for (const auto& move : moves) {
+            SDL_Renderer* renderer = SDL_GetRenderer(move.window);
+            const char* driver = renderer ? SDL_GetRendererName(renderer) : nullptr;
+            // The optional SDL Windows patch recognizes this scoped opt-in.
+            // CPU already retains its ULW bitmap; other renderers keep their
+            // existing behavior. An unpatched SDL simply ignores the property.
+            SDL_SetBooleanProperty(SDL_GetWindowProperties(move.window),
+                "ttplayer.windows.retain_during_move",
+                retain && driver && SDL_strcmp(driver, "direct3d11") == 0);
+        }
+        // These are owned top-level windows, all with the desktop as parent.
+        // Native WM_WINDOWPOSCHANGED notifications still update SDL's geometry.
+        // Unlike SDL_SetWindowPosition on the leader, this does not recursively
+        // resubmit all owned windows before we move each of them again.
+        HDWP batch = BeginDeferWindowPos(static_cast<int>(moves.size()));
+        for (const auto& move : moves) {
+            if (!batch) break;
+            batch = DeferWindowPos(batch, move.hwnd, nullptr, move.x, move.y, 0, 0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+        }
+        if (!batch || !EndDeferWindowPos(batch)) {
+            for (const auto& move : moves) SDL_SetWindowPosition(move.window, move.x, move.y);
+        }
+        for (const auto& move : moves) {
+            SDL_SetBooleanProperty(SDL_GetWindowProperties(move.window),
+                "ttplayer.windows.retain_during_move", false);
+        }
+    }
+#endif
 #ifdef TTPLAYER_HAS_X11_CURSORS
     if (pendingFlushDisplay) {
         XFlush(pendingFlushDisplay);
@@ -310,13 +464,51 @@ void SkinSurface::handleWindowResized(int w, int h) {
     logicalGeometry_.w = w;
     logicalGeometry_.h = h;
     if (w == rendererW_ && h == rendererH_) return;
+#ifdef _WIN32
+    if (layeredActive_) {
+        // Growing past the backing store rebuilds the renderer, and SDL
+        // destroys a renderer's textures with it: drop every handle we own
+        // before that happens.
+        const bool rebuilt = layered_.willRebuild(w, h);
+        if (rebuilt) {
+            clearTextCache();
+            textures_.clear();
+        }
+        if (!layered_.resize(w, h)) {
+            TTS_WARN("layered resize failed: %s", SDL_GetError());
+            return;
+        }
+        if (rebuilt || renderer_ != layered_.renderer()) {
+            renderer_ = layered_.renderer();
+            textures_.setRenderer(renderer_);
+            SDL_SetRenderDrawBlendMode(renderer_, SDL_BLENDMODE_BLEND);
+        }
+        const SDL_Rect viewport{0, 0, w, h};
+        SDL_SetRenderViewport(renderer_, &viewport);
+        rendererW_ = w;
+        rendererH_ = h;
+        // No shape to follow: a layered window hit-tests by alpha.
+        dirty_ = true;
+        return;
+    }
+#endif
     if (renderer_ &&
         SDL_SetRenderLogicalPresentation(renderer_, w, h,
                                          SDL_LOGICAL_PRESENTATION_STRETCH)) {
         rendererW_ = w;
         rendererH_ = h;
     }
+    // Windows startup A/B probe: SDL already reapplies its stored window shape
+    // when the native window is resized.  Skip this app-side second submission
+    // only when explicitly requested, so we can measure the duplicate work
+    // without changing normal behavior or the Linux native-input-shape path.
+#ifdef _WIN32
+    if (shapeSource_ && !getenv("TTPLAYER_WIN_SKIP_RESIZE_SHAPE_TEST")) {
+        refreshWindowInputShape();
+    }
+#else
     if (shapeSource_) refreshWindowInputShape();
+#endif
     dirty_ = true;
 }
 
@@ -388,6 +580,16 @@ void SkinSurface::submitGeometry(const Rect& r) {
     const bool positionChanged = r.x != ref.x || r.y != ref.y;
 
     bool submitted = false;
+#ifdef _WIN32
+    if (HWND hwnd = geometryWindowHandle(window_)) {
+        UINT flags = SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE;
+        if (!sizeChanged) flags |= SWP_NOSIZE;
+        if (!positionChanged) flags |= SWP_NOMOVE;
+        // Left/top resize must move and resize atomically to keep the opposite
+        // edge fixed. SDL receives the normal native geometry notifications.
+        submitted = SetWindowPos(hwnd, nullptr, r.x, r.y, r.w, r.h, flags) != 0;
+    }
+#endif
 #ifdef TTPLAYER_HAS_X11_CURSORS
     // One XMoveResizeWindow for the whole gesture: position and size travel in
     // a single request (so the opposite edge cannot jump for a frame), and the
@@ -454,9 +656,34 @@ int SkinSurface::countOpaquePixels() {
 }
 
 void SkinSurface::present() {
+#ifdef _WIN32
+    if (layeredActive_) {
+        if (renderer_) {
+            // Flush the frame into the DIB, then publish it.  This runs even
+            // while the HWND is still hidden, which is what lets the Windows
+            // startup path show a complete first frame.
+            SDL_RenderPresent(renderer_);
+            if (!layered_.present()) {
+                TTS_WARN("layered present failed: %s", SDL_GetError());
+            }
+        }
+        dirty_ = false;
+        return;
+    }
+#endif
     if (renderer_ && visible_) SDL_RenderPresent(renderer_);
     dirty_ = false;
 }
+
+#ifdef _WIN32
+void SkinSurface::handleWindowExposed() {
+    // UpdateLayeredWindow retains its published bitmap through moves and
+    // occlusion. Repainting it for SDL's synthetic move exposure only repeats
+    // software drawing, premultiplication and uploading identical pixels.
+    // Content changes and resize still set dirty_ through their normal paths.
+    if (!layeredActive_) markDirty();
+}
+#endif
 
 void SkinSurface::drawImage(const ImagePtr& img, const Rect& dst) {
     if (!img || !dst.valid() || !renderer_) return;
@@ -587,8 +814,9 @@ SDL_Texture* SkinSurface::cachedText(const std::string& utf8, const FontDesc& fo
     const uint32_t color = ((uint32_t)fg.r << 24) | ((uint32_t)fg.g << 16) |
                            ((uint32_t)fg.b << 8) | (uint32_t)fg.a;
 
-    // Heterogeneous lookup: a hit copies nothing.
-    if (auto it = textCache_.find(TextCacheView{utf8, family, px, color});
+    // GCC 9's libstdc++ does not implement C++20 heterogeneous lookup for
+    // unordered_map, so use the owning key type here.
+    if (auto it = textCache_.find(TextCacheKey{utf8, std::string(family), px, color});
         it != textCache_.end()) {
         it->second.used = ++textCacheClock_;
         w = it->second.w;
@@ -732,6 +960,12 @@ ImagePtr SkinSurface::shapeImageForCurrentSize() const {
 
 void SkinSurface::refreshWindowInputShape() {
     if (!window_ || !shapeSupported()) return;
+#ifdef _WIN32
+    // A layered window clips nothing and hit-tests by alpha, so it needs no
+    // shape at all -- and skipping this also skips the nine-slice mask work on
+    // every resize step.
+    if (layeredActive_) return;
+#endif
     ImagePtr mask = shapeImageForCurrentSize();
     if (!mask || !mask->valid()) return;
 
@@ -794,6 +1028,9 @@ void SkinSurface::applyShapeFromImage(const ImagePtr& img) {
 void SkinSurface::clearShape() {
     if (!window_) return;
     shapeSource_.reset();
+#ifdef _WIN32
+    if (layeredActive_) return;
+#endif
     if (shapeBackend_ == ShapeBackend::Inactive) return;
 
     if (shapeBackend_ == ShapeBackend::NativeInput) {

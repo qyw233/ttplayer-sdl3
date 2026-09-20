@@ -5,6 +5,9 @@
 #include <SDL3/SDL_mouse.h>
 #include <algorithm>
 #include <cmath>
+#ifdef _WIN32
+#include "platform/WindowsVisualBatch.h"
+#endif
 
 namespace tts {
 
@@ -426,6 +429,14 @@ void MainWindowSurface::drawSpectrum(const Rect& r) {
 
     const int gap = visualConfig_.spectrumWide ? 2 : 1;
     const int barWidth = std::max(2, (r.w - (bands - 1) * gap) / bands);
+#ifdef _WIN32
+    if (windowsVisualBatchEnabled(renderer_)) {
+        drawWindowsSpectrum(renderer_, r, bands, barWidth, gap, spectrumData_, peakData_,
+            visualConfig_.spectrumPeakColor,
+            [&](float grad) { return spectrumColorAt(visualConfig_, grad); });
+        return;
+    }
+#endif
     for (int i = 0; i < bands; ++i) {
         const int x = r.x + i * (barWidth + gap);
         const int bw = std::min(barWidth, r.x + r.w - x);
@@ -457,6 +468,13 @@ void MainWindowSurface::drawBlurScope(const Rect& r) {
         const int alpha = (int)(alphaF * (visualConfig_.blur ? 200.0f : 255.0f));
         Color c = visualConfig_.blurScopeColor;
         c.a = (uint8_t)std::clamp(alpha, 0, 255);
+
+#ifdef _WIN32
+        if (windowsVisualBatchEnabled(renderer_)) {
+            drawWindowsScopeLayer(renderer_, r, wave, c);
+            continue;
+        }
+#endif
 
         const int count = std::min<int>((int)wave.size(), r.w);
         for (int i = 0; i < count; ++i) {

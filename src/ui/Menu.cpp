@@ -6,6 +6,9 @@
 
 #include <SDL3/SDL_render.h>
 #include <cstdlib>
+#ifdef _WIN32
+#include "platform/WindowsRenderer.h"
+#endif
 
 namespace tts {
 
@@ -664,7 +667,13 @@ void MenuManager::createPopup(MenuPopup* parentPopup, SDL_Window* sdlParent,
     popup->w = width;
     popup->h = height;
 
-    SDL_WindowFlags flags = SDL_WINDOW_POPUP_MENU | SDL_WINDOW_TRANSPARENT;
+    // A menu popup is an opaque rectangle.  Under the CPU renderer a
+    // transparent window would have DWM composite the framebuffer's fourth
+    // byte as per-pixel alpha, and the software renderer writes 0 there for
+    // every filled rectangle (see WindowLayeredSurface.h), which would leave
+    // the popup background see-through.
+    SDL_WindowFlags flags = SDL_WINDOW_POPUP_MENU;
+    if (renderBackend() != RenderBackend::Software) flags |= SDL_WINDOW_TRANSPARENT;
     popup->window = SDL_CreatePopupWindow(sdlParent, x, y, width, height, flags);
     if (!popup->window) {
         popup->window = SDL_CreatePopupWindow(sdlParent, x, y, width, height, SDL_WINDOW_POPUP_MENU);
@@ -676,9 +685,12 @@ void MenuManager::createPopup(MenuPopup* parentPopup, SDL_Window* sdlParent,
         // top-level menu shows up as its own task bar entry.
         int parentX = 0, parentY = 0;
         SDL_GetWindowPosition(sdlParent, &parentX, &parentY);
-        popup->window = SDL_CreateWindow("ttplayer-menu", width, height,
-                                         SDL_WINDOW_BORDERLESS | SDL_WINDOW_TRANSPARENT |
-                                         SDL_WINDOW_ALWAYS_ON_TOP | SDL_WINDOW_UTILITY);
+        SDL_WindowFlags fallbackFlags = SDL_WINDOW_BORDERLESS |
+                                        SDL_WINDOW_ALWAYS_ON_TOP | SDL_WINDOW_UTILITY;
+        if (renderBackend() != RenderBackend::Software) {
+            fallbackFlags |= SDL_WINDOW_TRANSPARENT;
+        }
+        popup->window = SDL_CreateWindow("ttplayer-menu", width, height, fallbackFlags);
         if (popup->window) {
             SDL_SetWindowPosition(popup->window, parentX + x, parentY + y);
             popup->fallbackTopLevel = true;
@@ -691,10 +703,14 @@ void MenuManager::createPopup(MenuPopup* parentPopup, SDL_Window* sdlParent,
 
     // Follow the same renderer selection as the skin windows (CPU-only mode
     // must apply to menus too), with an automatic fallback.
+#ifdef _WIN32
+    popup->renderer = createWindowsRenderer(popup->window, renderDriverName());
+#else
     popup->renderer = SDL_CreateRenderer(popup->window, renderDriverName());
     if (!popup->renderer && renderDriverName()) {
         popup->renderer = SDL_CreateRenderer(popup->window, nullptr);
     }
+#endif
     if (!popup->renderer) {
         SDL_DestroyWindow(popup->window);
         popup->window = nullptr;

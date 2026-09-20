@@ -55,7 +55,21 @@ bool FontManager::init() {
     return true;
 }
 
+#ifdef _WIN32
 std::string FontManager::locateFontFile(const std::string& family) const {
+    const std::string key = lower(trim(family));
+    if (auto it = fontPaths_.find(key); it != fontPaths_.end()) return it->second;
+    std::string path = locateFontFileUncached(family);
+    // Cache misses too: an absent Noto font must not rescan Windows/Fonts for
+    // every new point size when attaching the same Chinese fallback.
+    fontPaths_.emplace(key, path);
+    return path;
+}
+
+std::string FontManager::locateFontFileUncached(const std::string& family) const {
+#else
+std::string FontManager::locateFontFile(const std::string& family) const {
+#endif
     std::string fam = trim(family);
     if (fam.empty()) fam = "SimSun";
 

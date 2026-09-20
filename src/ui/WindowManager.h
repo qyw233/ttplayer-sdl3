@@ -45,7 +45,8 @@ public:
 
     bool handleEvent(const SDL_Event& e);
     // Applies at most one interactive geometry update (drag + resize) per
-    // call.  The main loop calls this once per frame; mouse motion only marks
+    // call. Resize remains frame paced; Windows also calls updateDrag() on a
+    // separate input deadline. Mouse motion only marks
     // the session dirty so a backlog of motion events cannot turn into a
     // backlog of window-system requests.
     void updateInteractive();
@@ -93,6 +94,11 @@ public:
     void setCursorForResize(int x, int y);
     void syncWindowGeometries();
     void syncWindowGeometriesAfterResize();
+#ifdef _WIN32
+    // Keeps the native HWNDs hidden while their final sizes and first rendered
+    // frames are prepared.  Logical visibility continues to update normally.
+    void setNativeShowDeferred(bool deferred);
+#endif
     // Owner/transient relationship between the auxiliary windows and the main
     // window (the original TTPlayer binds every auxiliary window to the main
     // one; the window manager then keeps the group stacked with the auxiliaries

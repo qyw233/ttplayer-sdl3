@@ -1,5 +1,6 @@
 #pragma once
 #include "core/Geometry.h"
+#include "platform/WindowLayeredSurface.h"
 #include "ui/Control.h"
 #include "render/FontManager.h"
 #include "render/TextureStore.h"
@@ -57,6 +58,13 @@ public:
 
     bool visible() const { return visible_; }
     void setVisible(bool v);
+#ifdef _WIN32
+    // Initial Windows startup may prepare and present the complete first frame
+    // while the HWND remains hidden.  Releasing the deferral applies the most
+    // recent logical visibility exactly once.
+    void setNativeShowDeferred(bool deferred);
+    void handleWindowExposed();
+#endif
     void setAlwaysOnTop(bool v);
     void raise();
 
@@ -149,8 +157,17 @@ protected:
     TextureStore textures_;
     SDL_WindowID windowId_ = 0;
     bool visible_ = true;
+#ifdef _WIN32
+    bool nativeShowDeferred_ = false;
+#endif
     bool resizable_ = false;
     bool softwareRenderer_ = false;
+#ifdef _WIN32
+    // CPU mode on Windows owns its renderer through this presenter instead of
+    // letting SDL create one on the window; see WindowLayeredSurface.h.
+    LayeredPresenter layered_;
+    bool layeredActive_ = false;
+#endif
     enum class ShapeBackend { Inactive, NativeInput, SdlFallback };
     ShapeBackend shapeBackend_ = ShapeBackend::Inactive;
     ImagePtr shapeSource_;

@@ -33,6 +33,10 @@ private:
     struct Entry { TTF_Font* font = nullptr; std::vector<TTF_Font*> owned; };
 
     std::string locateFontFile(const std::string& family) const;
+#ifdef _WIN32
+    std::string locateFontFileUncached(const std::string& family) const;
+    mutable std::unordered_map<std::string, std::string> fontPaths_;
+#endif
     std::string locateFallbackCjk() const;
     TTF_Font* openFontFile(const std::string& path, int px);
 

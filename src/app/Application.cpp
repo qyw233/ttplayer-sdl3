@@ -9,8 +9,12 @@
 #include "core/RenderConfig.h"
 #include <SDL3/SDL.h>
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <cstring>
+#ifdef _WIN32
+#include "platform/WindowsDragProbe.h"
+#endif
 
 namespace tts {
 
@@ -108,6 +112,10 @@ std::string Application::resolveDefaultSkin() const {
 }
 
 void Application::cycleSkin(int direction) {
+#ifdef _WIN32
+    // Skin enumeration is only needed for cycling, not for the first frame.
+    if (skinFiles_.empty()) scanSkinsInDirectory(skinPath_);
+#endif
     if (skinFiles_.size() < 2) return;
     skinIndex_ = (skinIndex_ + direction + (int)skinFiles_.size()) % (int)skinFiles_.size();
     skinPath_ = skinFiles_[skinIndex_];
@@ -141,6 +149,15 @@ int Application::run(int argc, char** argv) {
         SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11");
     }
 #endif
+#ifdef _WIN32
+    // Windows treats the click that activates an unfocused window as a
+    // focus-only click and SDL swallows it by default
+    // (focus_click_pending in SDL's windows backend).  A drag that begins on
+    // the very click that activates the window therefore never starts, and the
+    // user has to press again.  Deliver the activation click to the app so a
+    // drag works on the first press, like native Windows applications.
+    SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
         TTS_WARN("SDL_Init failed: %s", SDL_GetError());
         return 1;
@@ -152,6 +169,15 @@ int Application::run(int argc, char** argv) {
         SDL_Quit();
         return 2;
     }
+
+#ifdef _WIN32
+    // The detailed startup probe intentionally observes the old ordering.
+    // Normal Windows startup keeps every HWND hidden until its final geometry
+    // and complete first frame are ready.
+    const bool deferInitialShow = getenv("TTPLAYER_WIN_STARTUP_TEST") == nullptr &&
+                                  getenv("TTPLAYER_DISABLE_STARTUP_FIX") == nullptr;
+    if (deferInitialShow) windows_.setNativeShowDeferred(true);
+#endif
 
     if (skinPath_.empty()) skinPath_ = resolveDefaultSkin();
     std::string resolved = findSkinFile(skinPath_);
@@ -165,12 +191,366 @@ int Application::run(int argc, char** argv) {
         SDL_Quit();
         return 3;
     }
+#ifndef _WIN32
     scanSkinsInDirectory(skinPath_);
+#endif
+
+#ifdef _WIN32
+    // Startup sequencing probe.  It deliberately expands the normal compact
+    // startup sequence into observable stages, but only in a finite test
+    // process selected by TTPLAYER_WIN_STARTUP_TEST.
+    if (const char* startupTest = getenv("TTPLAYER_WIN_STARTUP_TEST")) {
+        std::string error;
+        if (!windows_.loadSkin(skinPath_, error)) {
+            TTS_WARN("startup_test load skin failed: %s", error.c_str());
+            windows_.shutdown();
+            SDL_Quit();
+            return 4;
+        }
+
+        if (strcmp(startupTest, "timing") == 0) {
+            const Uint64 startNs = SDL_GetTicksNS();
+            windows_.applySkin();
+            const Uint64 shownNs = SDL_GetTicksNS();
+            int presentationAfterShowW = 0, presentationAfterShowH = 0;
+            SDL_RendererLogicalPresentation presentationMode = SDL_LOGICAL_PRESENTATION_DISABLED;
+            SDL_GetRenderLogicalPresentation(windows_.player()->renderer(),
+                                             &presentationAfterShowW,
+                                             &presentationAfterShowH,
+                                             &presentationMode);
+            windows_.layoutFromSkin(120, 120);
+            const Uint64 layoutNs = SDL_GetTicksNS();
+            windows_.syncWindowGeometries();
+            const Uint64 syncNs = SDL_GetTicksNS();
+            int presentationAfterSyncW = 0, presentationAfterSyncH = 0;
+            SDL_GetRenderLogicalPresentation(windows_.player()->renderer(),
+                                             &presentationAfterSyncW,
+                                             &presentationAfterSyncH,
+                                             &presentationMode);
+            const bool singlePresent = isTruthy(getenv("TTPLAYER_WIN_STARTUP_SINGLE"));
+            if (singlePresent) {
+                windows_.setAuxVisible(WindowKind::Equalizer, false);
+                windows_.setAuxVisible(WindowKind::Playlist, false);
+                windows_.setAuxVisible(WindowKind::Lyric, false);
+            }
+            SDL_Event event{};
+            int handled = 0;
+            while (SDL_PollEvent(&event)) {
+                windows_.handleEvent(event);
+                ++handled;
+            }
+            const Uint64 eventsNs = SDL_GetTicksNS();
+            const bool renderDetail = isTruthy(getenv("TTPLAYER_WIN_STARTUP_RENDER_DETAIL"));
+            if (renderDetail) {
+                SkinSurface* timedSurfaces[] = {
+                    windows_.player(), windows_.equalizer(),
+                    windows_.playlist(), windows_.lyric()
+                };
+                Uint64 renderTimes[4]{};
+                Uint64 presentTimes[4]{};
+                for (int i = 0; i < 4; ++i) {
+                    SkinSurface* surface = timedSurfaces[i];
+                    if (!surface || !surface->visible() || !surface->needsRender()) continue;
+                    const Uint64 before = SDL_GetTicksNS();
+                    surface->render();
+                    renderTimes[i] = SDL_GetTicksNS() - before;
+                }
+                for (int i = 0; i < 4; ++i) {
+                    SkinSurface* surface = timedSurfaces[i];
+                    if (!surface || !surface->visible() || !surface->needsRender()) continue;
+                    const Uint64 before = SDL_GetTicksNS();
+                    surface->present();
+                    presentTimes[i] = SDL_GetTicksNS() - before;
+                }
+                for (int i = 0; i < 4; ++i) {
+                    TTS_LOG("startup_render_detail index=%d render_ms=%.3f present_ms=%.3f",
+                            i, renderTimes[i] / 1000000.0,
+                            presentTimes[i] / 1000000.0);
+                }
+            } else {
+                windows_.renderAll();
+            }
+            const Uint64 presentNs = SDL_GetTicksNS();
+            const double nsToMs = 1.0 / 1000000.0;
+            TTS_LOG("startup_timing apply_ms=%.3f layout_ms=%.3f sync_ms=%.3f events_ms=%.3f present_ms=%.3f visible_to_sync_ms=%.3f visible_to_present_ms=%.3f events=%d single_present=%d presentation_after_show=%dx%d presentation_after_sync=%dx%d",
+                    (shownNs - startNs) * nsToMs,
+                    (layoutNs - shownNs) * nsToMs,
+                    (syncNs - layoutNs) * nsToMs,
+                    (eventsNs - syncNs) * nsToMs,
+                    (presentNs - eventsNs) * nsToMs,
+                    (syncNs - shownNs) * nsToMs,
+                    (presentNs - shownNs) * nsToMs,
+                    handled, singlePresent ? 1 : 0,
+                    presentationAfterShowW, presentationAfterShowH,
+                    presentationAfterSyncW, presentationAfterSyncH);
+            windows_.shutdown();
+            SDL_Quit();
+            return 0;
+        }
+
+        SkinSurface* startupSurfaces[] = {
+            windows_.player(), windows_.equalizer(), windows_.playlist(), windows_.lyric()
+        };
+        auto traceStartupStage = [&](const char* stage) {
+            SDL_Event pending[128]{};
+            int pendingCount = SDL_PeepEvents(pending, 128, SDL_PEEKEVENT,
+                                              SDL_EVENT_FIRST, SDL_EVENT_LAST);
+            if (pendingCount < 0) pendingCount = 0;
+            int exposed = 0, moved = 0, resized = 0, pixelSize = 0;
+            for (int i = 0; i < pendingCount; ++i) {
+                switch (pending[i].type) {
+                    case SDL_EVENT_WINDOW_EXPOSED: ++exposed; break;
+                    case SDL_EVENT_WINDOW_MOVED: ++moved; break;
+                    case SDL_EVENT_WINDOW_RESIZED: ++resized; break;
+                    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: ++pixelSize; break;
+                    default: break;
+                }
+            }
+            TTS_LOG("startup_test stage=%s pending=%d exposed=%d moved=%d resized=%d pixel_size=%d",
+                    stage, pendingCount, exposed, moved, resized, pixelSize);
+            for (int i = 0; i < 4; ++i) {
+                SkinSurface* surface = startupSurfaces[i];
+                if (!surface) continue;
+                int windowW = 0, windowH = 0;
+                int pixelW = 0, pixelH = 0;
+                int outputW = 0, outputH = 0;
+                int currentW = 0, currentH = 0;
+                int presentationW = 0, presentationH = 0;
+                SDL_RendererLogicalPresentation presentation = SDL_LOGICAL_PRESENTATION_DISABLED;
+                SDL_GetWindowSize(surface->window(), &windowW, &windowH);
+                SDL_GetWindowSizeInPixels(surface->window(), &pixelW, &pixelH);
+                SDL_GetRenderOutputSize(surface->renderer(), &outputW, &outputH);
+                SDL_GetCurrentRenderOutputSize(surface->renderer(), &currentW, &currentH);
+                SDL_GetRenderLogicalPresentation(surface->renderer(),
+                                                 &presentationW, &presentationH,
+                                                 &presentation);
+                TTS_LOG("startup_test surface stage=%s index=%d visible=%d dirty=%d app=%dx%d window=%dx%d pixels=%dx%d output=%dx%d current=%dx%d presentation=%dx%d mode=%d",
+                        stage, i, surface->visible() ? 1 : 0,
+                        surface->needsRender() ? 1 : 0,
+                        surface->logicalWidth(), surface->logicalHeight(),
+                        windowW, windowH, pixelW, pixelH, outputW, outputH,
+                        currentW, currentH, presentationW, presentationH,
+                        (int)presentation);
+            }
+        };
+
+        traceStartupStage("created_hidden");
+        windows_.applySkin();
+        traceStartupStage("skin_applied_pre_pump");
+        SDL_PumpEvents();
+        traceStartupStage("skin_applied_post_pump");
+        windows_.layoutFromSkin(120, 120);
+        traceStartupStage("layout_pre_sync");
+        windows_.syncWindowGeometries();
+        traceStartupStage("geometry_synced");
+
+        SDL_Event event{};
+        int handled = 0;
+        while (SDL_PollEvent(&event)) {
+            windows_.handleEvent(event);
+            ++handled;
+        }
+        TTS_LOG("startup_test handled_events=%d", handled);
+        traceStartupStage("events_handled");
+        windows_.renderAll();
+        traceStartupStage("first_present");
+
+        SDL_Delay(100);
+        SDL_PumpEvents();
+        while (SDL_PollEvent(&event)) windows_.handleEvent(event);
+        windows_.renderAll();
+        traceStartupStage("settled");
+        windows_.shutdown();
+        SDL_Quit();
+        return 0;
+    }
+#endif
+
     if (!applyLoadedSkin(false)) {
         SDL_Quit();
         return 4;
     }
     windows_.syncWindowGeometries();
+
+#ifdef _WIN32
+    if (deferInitialShow) {
+        // Pre-warm all four independent renderers at their final logical size.
+        // Presenting while hidden avoids exposing the 275x116 construction
+        // buffers; releasing the deferral then shows the completed frames.
+        windows_.renderAll();
+        windows_.setNativeShowDeferred(false);
+        // D3D11 uses a discard swap effect for transparent windows, so a frame
+        // presented while hidden is only a cache warm-up, not retained window
+        // content.  Repaint synchronously after ShowWindow, before yielding to
+        // the event loop/DWM; the warmed textures and text make this pass fast.
+        windows_.setAllDirty();
+        windows_.renderAll();
+    }
+#endif
+
+#ifdef _WIN32
+    // Opt-in Windows drag benchmark.  This lives outside the normal event loop
+    // and is compiled only on Windows, so it cannot change Linux/X11 behavior.
+    // Run separate processes when changing TTPLAYER_NO_SHAPE or
+    // SDL_WINDOW_RETAIN_CONTENT: shapeSupported() intentionally caches its
+    // environment switch for the lifetime of one process.
+    if (const char* value = getenv("TTPLAYER_WIN_PERF_TEST")) {
+        int frames = std::atoi(value);
+        if (frames <= 0) frames = 180;
+        frames = std::clamp(frames, 30, 1200);
+        int dragScale = 1;
+        if (const char* scale = getenv("TTPLAYER_WIN_DRAG_SCALE")) {
+            dragScale = std::clamp(std::atoi(scale), 1, 3);
+        }
+
+        const bool singleWindow = isTruthy(getenv("TTPLAYER_WIN_PERF_SINGLE"));
+        if (singleWindow) {
+            windows_.setAuxVisible(WindowKind::Equalizer, false);
+            windows_.setAuxVisible(WindowKind::Playlist, false);
+            windows_.setAuxVisible(WindowKind::Lyric, false);
+        }
+
+        SkinSurface* surfaces[] = {
+            windows_.player(), windows_.equalizer(), windows_.playlist(), windows_.lyric()
+        };
+        int visibleWindows = 0;
+        for (SkinSurface* surface : surfaces) {
+            if (surface && surface->visible()) ++visibleWindows;
+        }
+
+        // Clear startup notifications and present the fully laid-out skin once
+        // before timing.  The timed dirty count therefore comes from moving the
+        // native windows rather than initial skin loading.
+        SDL_Event event{};
+        Uint64 startupExposed = 0;
+        Uint64 startupMoved = 0;
+        Uint64 startupResized = 0;
+        Uint64 startupPixelSize = 0;
+        int windowW = 0, windowH = 0;
+        int pixelW = 0, pixelH = 0;
+        int outputW = 0, outputH = 0;
+        SDL_GetWindowSize(windows_.player()->window(), &windowW, &windowH);
+        SDL_GetWindowSizeInPixels(windows_.player()->window(), &pixelW, &pixelH);
+        SDL_GetRenderOutputSize(windows_.player()->renderer(), &outputW, &outputH);
+        SDL_PumpEvents();
+        while (SDL_PollEvent(&event)) {
+            switch (event.type) {
+                case SDL_EVENT_WINDOW_EXPOSED: ++startupExposed; break;
+                case SDL_EVENT_WINDOW_MOVED: ++startupMoved; break;
+                case SDL_EVENT_WINDOW_RESIZED: ++startupResized; break;
+                case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: ++startupPixelSize; break;
+                default: break;
+            }
+            windows_.handleEvent(event);
+        }
+        windows_.setAllDirty();
+        windows_.renderAll();
+        SDL_Delay(50);
+        SDL_PumpEvents();
+        while (SDL_PollEvent(&event)) windows_.handleEvent(event);
+        windows_.renderAll();
+
+        float startMouseX = 0.0f;
+        float startMouseY = 0.0f;
+        SDL_GetGlobalMouseState(&startMouseX, &startMouseY);
+        windows_.beginWindowDrag(windows_.player(), startMouseX, startMouseY);
+
+        Uint64 warpNs = 0;
+        Uint64 eventNs = 0;
+        Uint64 moveNs = 0;
+        Uint64 renderNs = 0;
+        Uint64 dirtyWindows = 0;
+        Uint64 exposedEvents = 0;
+        Uint64 movedEvents = 0;
+        Uint64 resizedEvents = 0;
+        Uint64 pixelSizeEvents = 0;
+        Uint64 otherEvents = 0;
+        bool warpOk = true;
+        const Uint64 totalStart = SDL_GetTicksNS();
+
+        for (int frame = 0; frame < frames; ++frame) {
+            // A triangular path avoids magnetic screen-edge behavior and
+            // returns close to the starting point every 80 frames.
+            const int phase = frame % 80;
+            const int dx = (phase <= 40 ? phase : 80 - phase) * 3 * dragScale;
+            const int dy = (phase <= 40 ? phase : 80 - phase) * dragScale;
+
+            Uint64 t0 = SDL_GetTicksNS();
+            if (!SDL_WarpMouseGlobal(startMouseX + (float)dx,
+                                     startMouseY + (float)dy)) {
+                warpOk = false;
+            }
+            SDL_PumpEvents();
+            warpNs += SDL_GetTicksNS() - t0;
+
+            t0 = SDL_GetTicksNS();
+            while (SDL_PollEvent(&event)) {
+                switch (event.type) {
+                    case SDL_EVENT_WINDOW_EXPOSED: ++exposedEvents; break;
+                    case SDL_EVENT_WINDOW_MOVED: ++movedEvents; break;
+                    case SDL_EVENT_WINDOW_RESIZED: ++resizedEvents; break;
+                    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: ++pixelSizeEvents; break;
+                    default: ++otherEvents; break;
+                }
+                windows_.handleEvent(event);
+            }
+            eventNs += SDL_GetTicksNS() - t0;
+
+            t0 = SDL_GetTicksNS();
+            windows_.updateDrag();
+            moveNs += SDL_GetTicksNS() - t0;
+
+            for (SkinSurface* surface : surfaces) {
+                if (surface && surface->visible() && surface->needsRender()) {
+                    ++dirtyWindows;
+                }
+            }
+            t0 = SDL_GetTicksNS();
+            windows_.renderAll();
+            renderNs += SDL_GetTicksNS() - t0;
+
+            // Give Win32/DWM time to issue the exposure and position messages
+            // caused by this frame.  This fixed wait is included only in
+            // total_ms, not in the component timings above.
+            SDL_Delay(8);
+        }
+
+        windows_.endWindowDrag();
+        SDL_WarpMouseGlobal(startMouseX, startMouseY);
+        const Uint64 totalNs = SDL_GetTicksNS() - totalStart;
+        const bool shapeInstalled = SDL_GetPointerProperty(
+            SDL_GetWindowProperties(windows_.player()->window()),
+            SDL_PROP_WINDOW_SHAPE_POINTER, nullptr) != nullptr;
+        const char* renderer = windows_.player()->renderer()
+            ? SDL_GetRendererName(windows_.player()->renderer()) : "(none)";
+        const bool retainContent = isTruthy(getenv("SDL_WINDOW_RETAIN_CONTENT"));
+        const bool noShape = getenv("TTPLAYER_NO_SHAPE") != nullptr;
+        const double nsToMs = 1.0 / 1000000.0;
+        TTS_LOG("win_perf_test drag_scale=%d", dragScale);
+        TTS_LOG("win_perf_test config frames=%d visible=%d single=%d renderer=%s shape=%d no_shape=%d retain=%d warp_ok=%d",
+                frames, visibleWindows, singleWindow ? 1 : 0,
+                renderer ? renderer : "(none)",
+                shapeInstalled ? 1 : 0, noShape ? 1 : 0,
+                retainContent ? 1 : 0, warpOk ? 1 : 0);
+        TTS_LOG("win_perf_test startup logical=%dx%d window=%dx%d pixels=%dx%d output=%dx%d exposed=%llu moved=%llu resized=%llu pixel_size=%llu",
+                windows_.player()->logicalWidth(), windows_.player()->logicalHeight(),
+                windowW, windowH, pixelW, pixelH, outputW, outputH,
+                (unsigned long long)startupExposed, (unsigned long long)startupMoved,
+                (unsigned long long)startupResized, (unsigned long long)startupPixelSize);
+        TTS_LOG("win_perf_test time total_ms=%.3f warp_ms=%.3f events_ms=%.3f move_ms=%.3f render_ms=%.3f active_ms=%.3f",
+                totalNs * nsToMs, warpNs * nsToMs, eventNs * nsToMs,
+                moveNs * nsToMs, renderNs * nsToMs,
+                (warpNs + eventNs + moveNs + renderNs) * nsToMs);
+        TTS_LOG("win_perf_test work dirty_windows=%llu exposed=%llu moved=%llu resized=%llu pixel_size=%llu other=%llu",
+                (unsigned long long)dirtyWindows,
+                (unsigned long long)exposedEvents, (unsigned long long)movedEvents,
+                (unsigned long long)resizedEvents, (unsigned long long)pixelSizeEvents,
+                (unsigned long long)otherEvents);
+        windows_.shutdown();
+        SDL_Quit();
+        return 0;
+    }
+#endif
 
     if (getenv("TTPLAYER_UI_TEST")) {
         bool pass = true;
@@ -1478,7 +1858,15 @@ int Application::run(int argc, char** argv) {
         std::string dir = shotDir;
         if (!dir.empty() && dir.back() != '/') dir += '/';
         auto saveOne = [&](const char* name, auto* surf) {
-            if (surf && surf->visible()) { SDL_SyncWindow(surf->window()); surf->saveScreenshot(dir + name); }
+            if (surf && surf->visible()) {
+                SDL_SyncWindow(surf->window());
+#ifdef _WIN32
+                // D3D11's discard swap chain does not retain a readable back
+                // buffer after present. Capture a freshly rendered frame.
+                surf->render();
+#endif
+                surf->saveScreenshot(dir + name);
+            }
         };
         saveOne("player.bmp", windows_.player());
         saveOne("equalizer.bmp", windows_.equalizer());
@@ -1504,9 +1892,22 @@ int Application::run(int argc, char** argv) {
     const bool stressRepaint = getenv("TTPLAYER_STRESS_REPAINT") != nullptr;
     uint32_t lastTick = SDL_GetTicks();
     uint32_t lastFrame = 0;
+#ifdef _WIN32
+    // Pointer movement has its own deadline. Rendering and resize retain the
+    // frame cadence, while a pure drag can follow the latest input sooner.
+    // Bound high-polling-rate mice to 250 geometry submissions per second.
+    Uint64 lastDragUpdate = 0;
+    constexpr Uint64 dragIntervalNs = 4 * SDL_NS_PER_MS;
+    const bool legacyDragPacing = getenv("TTPLAYER_LEGACY_DRAG_PACING") != nullptr;
+    WindowsDragProbe dragProbe;
+    dragProbe.start(windows_);
+#endif
     while (running_) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
+#ifdef _WIN32
+            if (dragProbe.handle(e)) continue;
+#endif
             if (e.type == SDL_EVENT_QUIT) { running_ = false; break; }
             if (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) { running_ = false; break; }
             if (e.type == SDL_EVENT_KEY_DOWN) {
@@ -1524,10 +1925,21 @@ int Application::run(int argc, char** argv) {
         }
         if (!running_) break;
 
-        // The whole event batch above only accumulates state. Geometry is
-        // submitted once per frame, so the number of window-system requests
-        // (and of pointer queries) is bound by the frame rate instead of by
-        // the mouse event rate.
+#ifdef _WIN32
+        if (!legacyDragPacing && windows_.isDragging() && !windows_.isResizing()) {
+            const Uint64 dragNow = SDL_GetTicksNS();
+            if (dragNow - lastDragUpdate >= dragIntervalNs) {
+                windows_.updateDrag();
+                lastDragUpdate = dragNow;
+            }
+        } else {
+            lastDragUpdate = 0;
+        }
+        if (dragProbe.observe()) break;
+#endif
+
+        // Resize and rendering stay frame paced. Windows pure dragging above
+        // has an independent deadline; other platforms retain frame pacing.
         const uint32_t now = SDL_GetTicks();
         const int32_t remaining = (int32_t)(lastFrame + kFrameIntervalMs) - (int32_t)now;
         if (remaining > 0) {
@@ -1536,12 +1948,29 @@ int Application::run(int argc, char** argv) {
             // awake ~900 times a second even with nothing to do; an idle app
             // now wakes up only at the frame rate.  NULL leaves the event in
             // the queue for the drain above.
+#ifdef _WIN32
+            int waitMs = remaining;
+            if (!legacyDragPacing && windows_.isDragging() && !windows_.isResizing()) {
+                const Uint64 elapsed = SDL_GetTicksNS() - lastDragUpdate;
+                const int dragWait = elapsed >= dragIntervalNs ? 0 :
+                    static_cast<int>((dragIntervalNs - elapsed + SDL_NS_PER_MS - 1) / SDL_NS_PER_MS);
+                waitMs = std::min(waitMs, dragWait);
+            }
+            SDL_WaitEventTimeout(nullptr, waitMs);
+#else
             SDL_WaitEventTimeout(nullptr, remaining);
+#endif
             continue;
         }
         lastFrame = now;
 
+#ifdef _WIN32
+        // Pure drag was already submitted before the render deadline check.
+        if (legacyDragPacing || !windows_.isDragging() || windows_.isResizing()) windows_.updateInteractive();
+        if (dragProbe.observe()) break;
+#else
         windows_.updateInteractive();
+#endif
 
         const uint32_t tickDelta = now - lastTick;
         lastTick = now;
@@ -1550,9 +1979,16 @@ int Application::run(int argc, char** argv) {
         windows_.renderAll();
     }
 
+#ifdef _WIN32
+    const int probeResult = dragProbe.finish();
+#endif
     windows_.shutdown();
     SDL_Quit();
+#ifdef _WIN32
+    return probeResult;
+#else
     return 0;
+#endif
 }
 
 }  // namespace tts

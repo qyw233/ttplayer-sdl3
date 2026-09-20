@@ -3,6 +3,15 @@
 #include <SDL3/SDL_properties.h>
 #include <SDL3/SDL_video.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <utility>
+#include <vector>
+#endif
+
 #if defined(TTPLAYER_HAS_X11_INPUT_SHAPE)
 #include <X11/Xlib.h>
 #include <X11/extensions/shape.h>
@@ -14,6 +23,59 @@
 #endif
 
 namespace tts {
+
+#ifdef _WIN32
+namespace {
+HWND shapeWindowHandle(SDL_Window* window) {
+    return static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(window),
+        SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+}
+
+// Merge equal runs vertically before crossing into GDI. SDL 3.2's fallback
+// creates and combines a GDI region for every scanline, then also installs a
+// renderer shape texture. The pixels already contain their correct alpha.
+HRGN alphaRegion(const RgbaImage& image) {
+    std::vector<RECT> rectangles;
+    std::vector<std::pair<int, int>> previousRuns, runs;
+    size_t previousStart = 0;
+    for (int y = 0; y < image.height; ++y) {
+        runs.clear();
+        const uint8_t* row = image.pixels.data() + (size_t)y * image.width * 4;
+        for (int x = 0; x < image.width;) {
+            while (x < image.width && row[(size_t)x * 4 + 3] == 0) ++x;
+            const int start = x;
+            while (x < image.width && row[(size_t)x * 4 + 3] != 0) ++x;
+            if (x > start) runs.emplace_back(start, x);
+        }
+        if (runs == previousRuns && !runs.empty()) {
+            for (size_t i = 0; i < runs.size(); ++i) rectangles[previousStart + i].bottom = y + 1;
+        } else {
+            previousStart = rectangles.size();
+            for (const auto& run : runs) rectangles.push_back(RECT{run.first, y, run.second, y + 1});
+        }
+        previousRuns.swap(runs);
+    }
+    // An entirely transparent skin needs an empty region, not a NULL region
+    // (which would restore the full rectangular window).
+    if (rectangles.empty()) return CreateRectRgn(0, 0, 0, 0);
+    if (rectangles.size() == 1) {
+        const RECT& r = rectangles.front();
+        return CreateRectRgn(r.left, r.top, r.right, r.bottom);
+    }
+    const size_t bytes = sizeof(RGNDATAHEADER) + rectangles.size() * sizeof(RECT);
+    if (bytes > std::numeric_limits<DWORD>::max()) return nullptr;
+    std::vector<DWORD> storage((bytes + sizeof(DWORD) - 1) / sizeof(DWORD));
+    auto* data = reinterpret_cast<RGNDATA*>(storage.data());
+    data->rdh.dwSize = sizeof(RGNDATAHEADER);
+    data->rdh.iType = RDH_RECTANGLES;
+    data->rdh.nCount = static_cast<DWORD>(rectangles.size());
+    data->rdh.nRgnSize = static_cast<DWORD>(rectangles.size() * sizeof(RECT));
+    data->rdh.rcBound = RECT{0, 0, image.width, image.height};
+    std::memcpy(data->Buffer, rectangles.data(), rectangles.size() * sizeof(RECT));
+    return ExtCreateRegion(nullptr, static_cast<DWORD>(bytes), data);
+}
+} // namespace
+#endif
 
 #if defined(TTPLAYER_HAS_X11_INPUT_SHAPE)
 namespace {
@@ -118,7 +180,20 @@ WindowInputShapeResult applyWindowInputShape(SDL_Window* window,
                                              const RgbaImage& alphaMask) {
     if (!window || !alphaMask.valid()) return WindowInputShapeResult::Failed;
 
-#if defined(TTPLAYER_HAS_X11_INPUT_SHAPE)
+#if defined(_WIN32)
+    HWND hwnd = shapeWindowHandle(window);
+    if (!hwnd) return WindowInputShapeResult::Unsupported;
+    HRGN region = alphaRegion(alphaMask);
+    if (!region) return WindowInputShapeResult::Failed;
+    if (!SetWindowRgn(hwnd, region, TRUE)) {
+        DeleteObject(region);
+        return WindowInputShapeResult::Failed;
+    }
+    // Windows owns region after a successful SetWindowRgn. Keeping this out of
+    // SDL_PROP_WINDOW_SHAPE_POINTER also prevents SDL from re-stretching the
+    // previous mask on the next resize before we submit the new nine-slice mask.
+    return WindowInputShapeResult::Applied;
+#elif defined(TTPLAYER_HAS_X11_INPUT_SHAPE)
     Display* display = nullptr;
     Window xwindow = 0;
     if (!x11WindowHandles(window, display, xwindow)) {
@@ -144,7 +219,7 @@ WindowInputShapeResult applyWindowInputShape(SDL_Window* window,
     XFlush(display);
     return WindowInputShapeResult::Applied;
 #else
-    // Windows and macOS intentionally use this same interface.  Until their
+    // Other platforms intentionally use this same interface. Until their
     // native input-only backends are supplied, SkinSurface can retain SDL's
     // accelerated-renderer fallback without coupling platform code to the UI.
     (void)alphaMask;
@@ -155,7 +230,12 @@ WindowInputShapeResult applyWindowInputShape(SDL_Window* window,
 WindowInputShapeResult clearWindowInputShape(SDL_Window* window) {
     if (!window) return WindowInputShapeResult::Failed;
 
-#if defined(TTPLAYER_HAS_X11_INPUT_SHAPE)
+#if defined(_WIN32)
+    HWND hwnd = shapeWindowHandle(window);
+    if (!hwnd) return WindowInputShapeResult::Unsupported;
+    return SetWindowRgn(hwnd, nullptr, TRUE)
+        ? WindowInputShapeResult::Applied : WindowInputShapeResult::Failed;
+#elif defined(TTPLAYER_HAS_X11_INPUT_SHAPE)
     Display* display = nullptr;
     Window xwindow = 0;
     if (!x11WindowHandles(window, display, xwindow)) {

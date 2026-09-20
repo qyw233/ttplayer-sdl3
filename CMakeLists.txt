@@ -1,4 +1,6 @@
-cmake_minimum_required(VERSION 3.20)
+# Ubuntu 20.04 ships CMake 3.16.  This project only uses features available
+# since that release, so keep the baseline compatible with the system toolchain.
+cmake_minimum_required(VERSION 3.16)
 project(TTPlayerSDL3 VERSION 0.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -6,16 +8,46 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(TTPLAYER_BUILD_TESTS "Build skin parser tests" ON)
+option(TTPLAYER_STATIC_LINK "Link a self-contained executable with MinGW" OFF)
+if(WIN32 AND DEFINED TTPLAYER_EXPECT_POINTER_SIZE AND
+   NOT "${CMAKE_SIZEOF_VOID_P}" STREQUAL "${TTPLAYER_EXPECT_POINTER_SIZE}")
+  message(FATAL_ERROR "Compiler pointer size does not match the requested Windows build architecture")
+endif()
+
+if(TTPLAYER_STATIC_LINK)
+  set(ZLIB_USE_STATIC_LIBS ON)
+endif()
 
 find_package(SDL3 CONFIG REQUIRED)
 find_package(SDL3_ttf CONFIG REQUIRED)
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(LIBZIP REQUIRED IMPORTED_TARGET libzip)
-pkg_check_modules(PUGIXML REQUIRED IMPORTED_TARGET pugixml)
+
+# Prefer the CMake packages exported by libzip and pugixml.  In particular,
+# libzip::zip carries zlib and the required Windows system libraries as
+# transitive dependencies.  pkg-config's normal (non --static) result does not
+# carry those dependencies and produced broken MinGW link lines.
+find_package(libzip CONFIG QUIET)
+find_package(pugixml CONFIG QUIET)
+if(NOT TARGET libzip::zip OR NOT TARGET pugixml::pugixml)
+  find_package(PkgConfig REQUIRED)
+endif()
+
+if(TARGET libzip::zip)
+  set(LIBZIP_TARGET libzip::zip)
+else()
+  pkg_check_modules(LIBZIP REQUIRED IMPORTED_TARGET libzip)
+  set(LIBZIP_TARGET PkgConfig::LIBZIP)
+endif()
+
+if(TARGET pugixml::pugixml)
+  set(PUGIXML_TARGET pugixml::pugixml)
+else()
+  pkg_check_modules(PUGIXML REQUIRED IMPORTED_TARGET pugixml)
+  set(PUGIXML_TARGET PkgConfig::PUGIXML)
+endif()
 
 find_path(STB_INCLUDE_DIR
   NAMES stb/stb_image.h
-  HINTS ${STB_INCLUDE_DIRS}
+  HINTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party" ${STB_INCLUDE_DIRS}
   PATHS /usr/include /usr/local/include)
 
 if(NOT STB_INCLUDE_DIR)
@@ -36,6 +68,7 @@ set(SOURCES
   src/render/FontManager.cpp
   src/render/TextureStore.cpp
   src/platform/WindowInputShape.cpp
+  src/platform/WindowLayeredSurface.cpp
   src/ui/Control.cpp
   src/ui/Menu.cpp
   src/ui/ScrollBarControl.cpp
@@ -63,6 +96,7 @@ set(HEADERS
   src/render/FontManager.h
   src/render/TextureStore.h
   src/platform/WindowInputShape.h
+  src/platform/WindowLayeredSurface.h
   src/ui/Control.h
   src/ui/Menu.h
   src/ui/ScrollBarControl.h
@@ -79,14 +113,20 @@ set(HEADERS
 add_executable(${PROJECT_NAME} ${SOURCES} ${HEADERS})
 target_include_directories(${PROJECT_NAME} PRIVATE src ${STB_INCLUDE_DIR})
 target_link_libraries(${PROJECT_NAME} PRIVATE
-  SDL3::SDL3
   SDL3_ttf::SDL3_ttf
-  PkgConfig::LIBZIP
-  PkgConfig::PUGIXML
+  SDL3::SDL3
+  ${LIBZIP_TARGET}
+  ${PUGIXML_TARGET}
 )
+if(MINGW AND TTPLAYER_STATIC_LINK)
+  target_link_options(${PROJECT_NAME} PRIVATE -static)
+endif()
 if(UNIX AND NOT APPLE)
     find_package(X11)
-    pkg_check_modules(XCURSOR IMPORTED_TARGET xcursor)
+    find_package(PkgConfig QUIET)
+    if(PKG_CONFIG_FOUND)
+        pkg_check_modules(XCURSOR IMPORTED_TARGET xcursor)
+    endif()
     if(X11_FOUND AND XCURSOR_FOUND)
         target_compile_definitions(${PROJECT_NAME} PRIVATE TTPLAYER_HAS_X11_CURSORS)
         target_link_libraries(${PROJECT_NAME} PRIVATE X11::X11 PkgConfig::XCURSOR)
@@ -98,10 +138,19 @@ if(UNIX AND NOT APPLE)
 endif()
 
 if(WIN32)
+  target_sources(${PROJECT_NAME} PRIVATE src/platform/WindowsRenderer.cpp src/platform/WindowsRenderer.h)
+  # UpdateLayeredWindow / CreateDIBSection for the CPU-mode presenter.
+  target_link_libraries(${PROJECT_NAME} PRIVATE user32 gdi32 dwmapi)
   target_compile_definitions(${PROJECT_NAME} PRIVATE UNICODE _UNICODE NOMINMAX)
+  set_target_properties(${PROJECT_NAME} PROPERTIES WIN32_EXECUTABLE TRUE)
+  if(MINGW)
+    # UNICODE makes SDL3's single-header entry point define wWinMain.  MinGW
+    # otherwise selects its ANSI WinMain startup object even with -mwindows.
+    target_link_options(${PROJECT_NAME} PRIVATE -municode)
+  endif()
 endif()
 
-
+if(TTPLAYER_BUILD_TESTS)
   add_executable(skin_scan tests/skin_scan.cpp
     src/core/Geometry.cpp
     src/zip/ZipArchive.cpp
@@ -111,9 +160,13 @@ endif()
     src/skin/SpriteSheet.cpp
   )
   target_include_directories(skin_scan PRIVATE src ${STB_INCLUDE_DIR})
-  target_link_libraries(skin_scan PRIVATE SDL3::SDL3 SDL3_ttf::SDL3_ttf PkgConfig::LIBZIP PkgConfig::PUGIXML)
+  target_link_libraries(skin_scan PRIVATE
+    SDL3_ttf::SDL3_ttf SDL3::SDL3 ${LIBZIP_TARGET} ${PUGIXML_TARGET}
+  )
+  if(MINGW AND TTPLAYER_STATIC_LINK)
+    target_link_options(skin_scan PRIVATE -static)
+  endif()
 
-if(TTPLAYER_BUILD_TESTS)
   enable_testing()
   add_executable(skin_parser_test tests/skin_parser_test.cpp
     src/core/Geometry.cpp
@@ -125,10 +178,55 @@ if(TTPLAYER_BUILD_TESTS)
   )
   target_include_directories(skin_parser_test PRIVATE src ${STB_INCLUDE_DIR})
   target_link_libraries(skin_parser_test PRIVATE
-    SDL3::SDL3
     SDL3_ttf::SDL3_ttf
-    PkgConfig::LIBZIP
-    PkgConfig::PUGIXML
+    SDL3::SDL3
+    ${LIBZIP_TARGET}
+    ${PUGIXML_TARGET}
   )
+  if(MINGW AND TTPLAYER_STATIC_LINK)
+    target_link_options(skin_parser_test PRIVATE -static)
+  endif()
   add_test(NAME skin_parser_test COMMAND skin_parser_test)
+
+  if(WIN32)
+    add_executable(windows_platform_test tests/windows_platform_test.cpp
+      src/platform/WindowInputShape.cpp src/platform/WindowLayeredSurface.cpp)
+    target_include_directories(windows_platform_test PRIVATE src)
+    target_compile_definitions(windows_platform_test PRIVATE NOMINMAX)
+    target_link_libraries(windows_platform_test PRIVATE SDL3::SDL3 user32 gdi32 dwmapi)
+    if(MINGW AND TTPLAYER_STATIC_LINK)
+      target_link_options(windows_platform_test PRIVATE -static)
+    endif()
+    add_test(NAME windows_platform_test COMMAND windows_platform_test)
+    add_executable(windows_premultiply_test tests/windows_premultiply_test.cpp)
+    target_include_directories(windows_premultiply_test PRIVATE src)
+    target_link_libraries(windows_premultiply_test PRIVATE SDL3::SDL3)
+    if(MINGW AND TTPLAYER_STATIC_LINK)
+      target_link_options(windows_premultiply_test PRIVATE -static)
+    endif()
+    add_test(NAME windows_premultiply_test COMMAND windows_premultiply_test)
+    add_executable(windows_visual_batch_test tests/windows_visual_batch_test.cpp)
+    target_include_directories(windows_visual_batch_test PRIVATE src)
+    target_compile_definitions(windows_visual_batch_test PRIVATE NOMINMAX)
+    target_link_libraries(windows_visual_batch_test PRIVATE SDL3::SDL3)
+    if(MINGW AND TTPLAYER_STATIC_LINK)
+      target_link_options(windows_visual_batch_test PRIVATE -static)
+    endif()
+    foreach(backend software direct3d11)
+      add_test(NAME windows_${backend}_visual_batch COMMAND windows_visual_batch_test ${backend})
+      set_tests_properties(windows_${backend}_visual_batch PROPERTIES RUN_SERIAL TRUE)
+    endforeach()
+    add_executable(windows_modern_renderer_test tests/windows_modern_renderer_test.cpp
+      src/platform/WindowsRenderer.cpp)
+    target_include_directories(windows_modern_renderer_test PRIVATE src)
+    target_compile_definitions(windows_modern_renderer_test PRIVATE NOMINMAX)
+    target_link_libraries(windows_modern_renderer_test PRIVATE SDL3::SDL3 user32 gdi32 dwmapi)
+    if(MINGW AND TTPLAYER_STATIC_LINK)
+      target_link_options(windows_modern_renderer_test PRIVATE -static)
+    endif()
+    foreach(backend direct3d11 direct3d12 vulkan)
+      add_test(NAME windows_${backend}_animation COMMAND windows_modern_renderer_test ${backend})
+      set_tests_properties(windows_${backend}_animation PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+    endforeach()
+  endif()
 endif()

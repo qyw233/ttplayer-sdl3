@@ -689,7 +689,11 @@ bool WindowManager::handleEvent(const SDL_Event& e) {
             // dragging jitter against the magnetic dead zone.
             surf->handleWindowMoved(e.window.data1, e.window.data2);
         } else if (e.type == SDL_EVENT_WINDOW_EXPOSED) {
+#ifdef _WIN32
+            surf->handleWindowExposed();
+#else
             surf->markDirty();
+#endif
         }
         return surf->handleEvent(e);
     }
@@ -893,6 +897,25 @@ void WindowManager::setAllDirty() {
     if (playlist_) playlist_->markDirty();
     if (lyric_) lyric_->markDirty();
 }
+
+#ifdef _WIN32
+void WindowManager::setNativeShowDeferred(bool deferred) {
+    if (deferred) {
+        if (player_) player_->setNativeShowDeferred(true);
+        if (eq_) eq_->setNativeShowDeferred(true);
+        if (playlist_) playlist_->setNativeShowDeferred(true);
+        if (lyric_) lyric_->setNativeShowDeferred(true);
+        return;
+    }
+    // Release owned utility windows first and the taskbar/owner window last.
+    // This minimizes the interval in which the externally observable main HWND
+    // is visible before Application performs its immediate cached repaint.
+    if (eq_) eq_->setNativeShowDeferred(false);
+    if (playlist_) playlist_->setNativeShowDeferred(false);
+    if (lyric_) lyric_->setNativeShowDeferred(false);
+    if (player_) player_->setNativeShowDeferred(false);
+}
+#endif
 
 void WindowManager::setCursorForResize(int, int) {
     // Cursor switching is handled during mouse motion dispatch.

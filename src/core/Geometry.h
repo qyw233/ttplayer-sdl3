@@ -72,6 +72,7 @@ struct Rect {
     }
     Rect expandedTo(const Rect& o) const { return united(o); }
     bool operator==(const Rect& o) const { return x == o.x && y == o.y && w == o.w && h == o.h; }
+    bool operator!=(const Rect& o) const { return !(*this == o); }
 };
 
 struct FPoint {

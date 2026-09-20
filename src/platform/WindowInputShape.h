@@ -6,8 +6,9 @@
 
 namespace tts {
 
-// Platform-neutral contract for changing only a native window's input region.
-// It deliberately does not alter the renderer or the visible window contents.
+// Native shape without involving SDL's renderer-composited shape texture.
+// X11 changes only input. Windows uses a window region, clipping fully
+// transparent pixels as well; partial alpha remains the renderer's responsibility.
 // Platform backends can be added independently without leaking their native
 // handles into SkinSurface.
 enum class WindowInputShapeResult {
